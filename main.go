@@ -156,28 +156,49 @@ func handleIngest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 5. Check Threading (Case ID)
-	var caseID *string // Pointer because it can be null
-	var threadID = email.Header.Get("Message-ID") // Use Message-ID as thread anchor
+// 5. Check Threading (Case ID)
+	var caseID *string 
 
-	// Look for In-Reply-To header matching a previous message
+	// Strategy A: Check Email Headers (Standard Threading)
 	inReplyTo := email.Header.Get("In-Reply-To")
 	if inReplyTo != "" {
 		var foundCaseID string
-		// Clean the header (sometimes has < >)
 		inReplyToClean := strings.Trim(inReplyTo, "<>")
-
+		
+		// Find the message we are replying to
 		err := tx.QueryRow(ctx, `
-			SELECT case_id FROM messages
-			WHERE office_id = $1 AND message_id_header = $2
+			SELECT case_id FROM messages 
+			WHERE office_id = $1 AND message_id_header = $2 
 			LIMIT 1`, officeID, inReplyToClean).Scan(&foundCaseID)
 
 		if err == nil {
 			caseID = &foundCaseID
-			threadID = foundCaseID // Group by case technically
 		}
 	}
 
+	// Strategy B: Check Subject Line (Smart Grouping)
+	// If it wasn't a direct reply (Strategy A failed), check if this constituent
+	// has an open case with the exact same subject.
+	if caseID == nil {
+		cleanSubject := cleanSubjectPrefixes(email.Subject) // remove Re:, Fwd:
+		var foundCaseID string
+
+		err := tx.QueryRow(ctx, `
+			SELECT case_id FROM messages 
+			WHERE office_id = $1 
+			  AND constituent_id = $2
+			  -- This is a fuzzy match: checks if DB subject contains our new subject or vice versa
+			  AND (subject ILIKE '%' || $3 || '%' OR $3 ILIKE '%' || subject || '%')
+			  AND received_at > NOW() - INTERVAL '30 days'
+			ORDER BY received_at DESC 
+			LIMIT 1`, officeID, constituentID, cleanSubject).Scan(&foundCaseID)
+		if err == nil {
+			caseID = &foundCaseID
+		}
+	}
+
+    // If caseID is still nil here, a new Case row will eventually be created 
+    // (depending on how your database handles null case_ids, or you insert a new case here)
 	// 6. Insert Message
 	var messageID string
 	// Use Body (Text) or HTML if text is empty
@@ -270,4 +291,19 @@ func uploadToStorage(path string, data io.Reader, contentType string) error {
 	}
 
 	return nil
+}
+
+func cleanSubjectPrefixes(subject string) string {
+	subject = strings.TrimSpace(subject)
+	lower := strings.ToLower(subject)
+	
+	// prefixes to strip
+	prefixes := []string{"re:", "fwd:", "fw:", "reply:"}
+	
+	for _, p := range prefixes {
+		if strings.HasPrefix(lower, p) {
+			return cleanSubjectPrefixes(subject[len(p):])
+		}
+	}
+	return subject
 }
