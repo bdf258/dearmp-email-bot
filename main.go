@@ -26,6 +26,23 @@ type Config struct {
 var config Config
 var db *pgxpool.Pool
 
+// allowedAttachmentTypes defines the whitelist of permitted MIME types for attachments
+var allowedAttachmentTypes = map[string]bool{
+	"application/pdf":   true,
+	"image/jpeg":        true,
+	"image/png":         true,
+	"text/plain":        true,
+	"application/msword": true,
+}
+
+// isAllowedAttachmentType checks if a content type is in the whitelist
+func isAllowedAttachmentType(contentType string) bool {
+	// Normalize content type (strip charset and other parameters)
+	ct := strings.Split(contentType, ";")[0]
+	ct = strings.TrimSpace(strings.ToLower(ct))
+	return allowedAttachmentTypes[ct]
+}
+
 func main() {
 	// 1. Load Config
 	config = Config{
@@ -215,11 +232,11 @@ func handleIngest(w http.ResponseWriter, r *http.Request) {
 
 	err = tx.QueryRow(ctx, `
 		INSERT INTO messages (
-			office_id, case_id, constituent_id, direction, channel,
+			office_id, case_id, direction, channel,
 			subject, snippet, body_search_text, message_id_header, in_reply_to_header, received_at
-		) VALUES ($1, $2, $3, 'inbound', 'email', $4, $5, $6, $7, $8, NOW())
+		) VALUES ($1, $2, 'inbound', 'email', $3, $4, $5, $6, $7, NOW())
 		RETURNING id`,
-		officeID, caseID, constituentID, email.Subject, snippet, email.TextBody,
+		officeID, caseID, email.Subject, snippet, email.TextBody,
 		strings.Trim(email.Header.Get("Message-ID"), "<>"), inReplyTo,
 	).Scan(&messageID)
 
@@ -231,6 +248,12 @@ func handleIngest(w http.ResponseWriter, r *http.Request) {
 
 	// 7. Handle Attachments
 	for _, attach := range email.Attachments {
+		// Security: Validate attachment content type against whitelist
+		if !isAllowedAttachmentType(attach.ContentType) {
+			log.Printf("WARNING: Skipping attachment '%s' with disallowed content type: %s", attach.Filename, attach.ContentType)
+			continue
+		}
+
 		// Generate path: office_id/message_id/filename
 		storagePath := fmt.Sprintf("%s/%s/%s", officeID, messageID, attach.Filename)
 
